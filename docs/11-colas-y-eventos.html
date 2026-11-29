@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Colas y eventos: el outbox, el webhook firmado y la idempotencia</title>
+</head>
+<body>
+
+<article>
+
+<header>
+<h1>Colas y eventos: el outbox, el webhook firmado y la idempotencia</h1>
+
+<p><strong>Resumen:</strong> cuando una tarea se completa, billing debe facturar. Si
+task-service escribe la tarea y luego llama a billing por HTTP, un fallo entre las dos
+escrituras deja una tarea completada sin factura; si el emisor reintenta, deja dos.
+Aquí el evento se escribe en la <strong>misma transacción</strong> que la tarea (patrón
+outbox), un cartero lo entrega por <strong>webhook firmado con HMAC SHA-256</strong> y el
+receptor resuelve la idempotencia con un <code>UNIQUE</code>. El resultado es
+<em>at-least-once</em> de verdad: puede llegar dos veces, no factura dos veces.</p>
+
+<p>Este capítulo no portó el correo de la serie: solo el camino
+<em>evento → factura</em>. RabbitMQ (b0.10) tampoco: no hay broker, y la cola de
+facturas es una tabla en la SQLite de billing-service. La validación es con las tres
+suites herméticas; no se mató ningún servicio para probar el E2E.</p>
+
+<p>Referencia de la serie Laravel: <code>laravel/docs/11-colas-y-eventos.html</code>.
+Como siempre, <code>laravel/</code> solo se leyó: todos los cambios están en la app
+FastAPI.</p>
+</header>
+
+<nav>
+<h2>Contenido</h2>
+<ol>
+<li><a href="#problema">El problema: dos escrituras, dos bases</a></li>
+<li><a href="#paquete">El paquete 3: el mecanismo sin la política</a></li>
+<li><a href="#uv">Comandos UV y CLI de este capítulo</a></li>
+<li><a href="#productor">El productor: la transición en task-service</a></li>
+<li><a href="#cartero">El cartero: firma, headers y reintentos</a></li>
+<li><a href="#receptor">El receptor: verificaciones en orden</a></li>
+<li><a href="#idempotencia">La idempotencia: memoria primero, UNIQUE después</a></li>
+<li><a href="#tests">Tests</a></li>
+<li><a href="#estado">Estado actual</a></li>
+</ol>
+</nav>
+
+<hr>
+
+<h2 id="problema">1. El problema: dos escrituras, dos bases</h2>
+
+<p>La alternativa ingenua es completar la tarea en task-service y, justo después,
+llamar a billing-service. Esa secuencia tiene dos agujeros:</p>
+
+<pre><code>UPDATE tasks ... COMMIT        → el usuario ya ve la tarea completada
+POST /api/bills ...            → si billing está caído, NO hay factura
+
+UPDATE tasks ... COMMIT
+POST /api/bills ... 200
+POST /api/bills ... 200 (reintento) → DOS facturas</code></pre>
+
+<p>El outbox invierte la responsabilidad. La escritura del evento ocurre <em>antes</em>
+del commit de negocio, en la misma transacción y en la misma SQLite; nadie llama a
+billing dentro del request. Un proceso aparte —el cartero— lee lo pendiente y lo reparte.
+Así la tarea no puede completarse sin su evento, y un receptor caído solo retrasa la
+entrega.</p>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Pieza del capítulo Laravel</th><th>En FastAPI</th><th>Detalle</th></tr>
+<tr><td>Patrón outbox con dos tablas</td><td>Sí</td><td><code>outbox_events</code> y <code>outbox_deliveries</code> en la BD de task-service</td></tr>
+<tr><td>Webhook firmado HMAC</td><td>Sí</td><td>HMAC SHA-256 sobre el cuerpo crudo, con <code>hmac.compare_digest</code></td></tr>
+<tr><td>Reintentos con backoff</td><td>Sí</td><td>Una fila de entrega por (evento, subscriptor); backoff 10/30/120 s</td></tr>
+<tr><td>Anti-replay en caché</td><td>Sí, en memoria</td><td><code>SeenEvents</code> con <code>threading.Lock</code>, por proceso</td></tr>
+<tr><td>Cola <code>invoices</code></td><td>Sí, como tabla</td><td><code>invoice_jobs</code> en la BD de billing-service, sin broker</td></tr>
+<tr><td>Cola <code>mails</code></td><td>No</td><td>Decisión del capítulo: sin correo, solo evento → factura</td></tr>
+<tr><td>RabbitMQ (b0.10)</td><td>No</td><td>Sigue fuera de alcance; aquí no hay <code>docker compose</code></td></tr>
+</table>
+
+<h2 id="paquete">2. El paquete 3: el mecanismo sin la política</h2>
+
+<p>Nace <code>packages/microservices-events/</code>, un tercer proyecto <code>uv</code>
+con el mismo esqueleto PEP 420 que los otros dos: <code>demo/</code> y
+<code>demo/microservices/</code> sin <code>__init__.py</code>, solo la hoja
+<code>demo/microservices/events/</code> lo lleva. Se instala editable en task-service
+y en billing-service. Contiene el mecanismo repetible; la política —quién se suscribe,
+con qué secreto y cuánto cuesta la factura— sigue en la configuración de cada app.</p>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Archivo</th><th>Qué hace</th></tr>
+<tr><td><code>models.py</code></td><td><code>EventsBase</code> (un <code>DeclarativeBase</code> propio), <code>OutboxEvent</code>, <code>OutboxDelivery</code> y <code>record()</code>. <code>record()</code> hace <code>flush</code>, nunca <code>commit</code>: quien decide el commit es la transacción de negocio.</td></tr>
+<tr><td><code>envelope.py</code></td><td>Convierte el evento en el JSON canónico <code>{event_id, type, occurred_at, payload}</code>. El cuerpo se serializa una sola vez y esos bytes son los que se firman y se envían.</td></tr>
+<tr><td><code>signature.py</code></td><td><code>sign(body, secret)</code> y <code>verify(body, signature, secret)</code>, con SHA-256 y comparación de tiempo constante.</td></tr>
+<tr><td><code>dispatcher.py</code></td><td><code>dispatch_pending(db, subscribers)</code>: entregas pendientes, una fila por subscriptor, reintentos y estados.</td></tr>
+<tr><td><code>receiver.py</code></td><td><code>verify_event(request, secret, seen, max_age)</code>: lee el body crudo, comprueba secreto, frescura, firma y replay antes de que la ruta haga nada.</td></tr>
+<tr><td><code>seen.py</code></td><td><code>SeenEvents</code>: marcas de eventos vistos con expiración y <code>Lock</code>, para uso concurrente dentro de un proceso.</td></tr>
+<tr><td><code>config.py</code></td><td>Defaults operativos del reparto: <code>EVENTS_TIMEOUT=3</code>, <code>EVENTS_MAX_ATTEMPTS=5</code> y <code>EVENTS_BACKOFF=10,30,120</code>.</td></tr>
+</table>
+
+<p>Las columnas de fecha son <code>datetime</code> naive en UTC, igual que en los otros
+servicios: sqlite no conserva <code>tzinfo</code>. Al formar el envelope se le añade
+<code>UTC</code> antes de <code>isoformat()</code>, para que el receptor vea un
+<code>+00:00</code> correcto.</p>
+
+<div>
+<p><strong>Decisión de diseño:</strong> el paquete no sabe qué es <code>task.completed</code>,
+no conoce la URL de billing y no crea facturas. Si supiera todo eso, sería un cuarto
+servicio disfrazado de librería. Aquí solo están las piezas que se repetirían en cualquier
+par productor/receptor de la serie.</p>
+</div>
+
+<h2 id="uv">3. Comandos UV y CLI de este capítulo</h2>
+
+<pre><code># 1. Paquete nuevo (proyecto uv propio, igual que los otros dos)
+cd packages/microservices-events &amp;&amp; uv sync
+
+# 2. Cada consumidor lo enlaza en modo editable
+cd ../../task-service    &amp;&amp; uv add --editable ../packages/microservices-events
+cd ../billing-service    &amp;&amp; uv add --editable ../packages/microservices-events
+
+# 3. Suites: siempre desde el directorio de cada servicio
+cd user-service     &amp;&amp; uv run pytest -q    # 32/32
+cd ../task-service  &amp;&amp; uv run pytest -q    # 33/33
+cd ../billing-service &amp;&amp; uv run pytest -q  # 28/28
+
+# 4. Servicios en pie (cada uno en su directorio)
+cd task-service    &amp;&amp; uv run uvicorn app.main:app --port 8001
+cd billing-service &amp;&amp; uv run uvicorn app.main:app --port 8002
+
+# 5. Cartero y worker de facturas (sustitutos de los comandos artisan)
+cd task-service    &amp;&amp; uv run python -m app.dispatch_outbox
+cd billing-service &amp;&amp; uv run python -m app.worker</code></pre>
+
+<p>El mismo secreto compartido se declara dos veces, una por lado:</p>
+
+<pre><code># task-service (productor)
+BILLING_EVENTS_URL=http://127.0.0.1:8002/api/events
+BILLING_EVENTS_SECRET=un-secreto-largo-y-aleatorio
+
+# billing-service (receptor)
+TASK_EVENTS_SECRET=un-secreto-largo-y-aleatorio     # EL MISMO valor
+EVENTS_MAX_AGE=120
+BILLING_CHARGE_PER_TASK=10.0
+INVOICE_JOB_MAX_ATTEMPTS=3</code></pre>
+
+<p>Si los secretos no coinciden, el receptor responde <strong>401</strong> y la entrega
+entra en backoff. Es el primer sitio donde mirar cuando un evento "no llega".</p>
+
+<h2 id="productor">4. El productor: la transición en task-service</h2>
+
+<p>La lógica se extrajo a <code>app/completion.py</code>. Solo
+<code>PUT /api/tasks/{id}</code> que pase de <code>pending</code> a
+<code>completed</code> emite; un <code>POST</code> que ya naciera completada no emite,
+y un <code>PUT</code> repetido sobre una tarea completada no re-emite. La ruta hace:</p>
+
+<pre><code>task = find_owned(task_id, current_user, db)
+status = normalize_status(payload.status, task.status)
+if status == STATUS_COMPLETED:
+    # La tarea y su evento viven en el mismo commit.
+    complete_task(db, task, current_user, request_id.get(), payload.title)
+else:
+    ...
+db.commit()</code></pre>
+
+<p><code>complete_task()</code> cambia el status, llama a <code>record()</code> con el
+payload <code>{task_id, task_title, user_id, actor}</code> y graba el
+<code>event_id</code> (uuid4) en <code>outbox_events</code>. El <code>trace_id</code>
+sale del <code>ContextVar</code> de observabilidad: el mismo
+<code>X-Request-Id</code> del PUT viajará después como header del webhook. No hay
+SMTP, no hay job <code>mails</code>, no hay hilo que espere a billing.</p>
+
+<p>El <strong>user_id lo pone el sistema</strong> desde la identidad validada y viaja en el
+payload del evento; el actor es el dict de identidad de la frontera. Se conserva así la
+regla del capítulo 10: el cliente nunca puede inyectar la identidad.</p>
+
+<div>
+<p><strong>La prueba que importa:</strong> un test llama a <code>complete_task()</code> y
+hace <code>rollback()</code>; comprueba que la tarea sigue en <code>pending</code> y que
+<code>outbox_events</code> está vacía. Sin ese test, el outbox es solo una idea bonita.</p>
+</div>
+
+<h2 id="cartero">5. El cartero: firma, headers y reintentos</h2>
+
+<p><code>cd task-service &amp;&amp; uv run python -m app.dispatch_outbox</code> entra en
+<code>app/dispatch_outbox.py</code>, toma la configuración <code>SUBSCRIBERS</code> de
+<code>app/config.py</code> y llama a <code>dispatch_pending()</code>. Envía como máximo
+50 eventos por pasada. No hay scheduler: en desarrollo se ejecuta a mano (o con el
+temporizador que cada uno prefiera).</p>
+
+<p>Headers del POST:</p>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Header</th><th>Contenido</th></tr>
+<tr><td><code>X-Event-Signature</code></td><td>HMAC SHA-256 en hexadecimal del cuerpo exacto</td></tr>
+<tr><td><code>X-Event-Id</code></td><td>uuid4 del evento, la clave de idempotencia</td></tr>
+<tr><td><code>X-Event-Type</code></td><td><code>task.completed</code></td></tr>
+<tr><td><code>X-Event-Timestamp</code></td><td>segundos Unix; el receptor lo compara con su reloj</td></tr>
+<tr><td><code>X-Request-Id</code></td><td>la traza del PUT que completó la tarea</td></tr>
+</table>
+
+<p>Por cada (evento, subscriptor) se crea <strong>una sola fila</strong> en
+<code>outbox_deliveries</code> con unicidad compuesta. Antes de enviar se incrementa
+<code>attempts</code>. Una respuesta 2xx marca <code>delivered</code>; un
+<code>ConnectError</code>/<code>ConnectTimeout</code> o un HTTP no 2xx deja la fila
+<code>pending</code> con <code>available_at</code> en el futuro: 10 s, 30 s, 120 s y
+después 120 s otra vez. A las 5 tentativas pasa a <code>failed</code> y se loguea en
+ERROR, sin bloquear el reparto del resto. El retorno de <code>dispatch_pending()</code>
+cuenta entregas, no eventos: un evento a dos receptores cuenta dos.</p>
+
+<p>No hay circuit breaker aquí. El reintento lo decide la fila en la base, no la llamada
+HTTP: un receptor caído pesa como retraso, nunca como pérdida del evento.</p>
+
+<h2 id="receptor">6. El receptor: verificaciones en orden</h2>
+
+<p><code>POST /api/events</code> en billing-service no usa el cliente del IdP: es
+autenticación servicio a servicio por HMAC. La dependencia
+<code>verify_event()</code> lee el cuerpo crudo antes de deserializar nada y aplica
+estas guardas, en este orden:</p>
+
+<ol>
+<li><strong>¿Hay secreto configurado?</strong> Si no, <strong>500</strong>
+(<code>Receptor no configurado</code>). Es un fallo de configuración, no de identidad:
+nunca se disfraza de 401.</li>
+<li><strong>¿Es fresco?</strong> El <code>X-Event-Timestamp</code> debe estar dentro de
+<code>EVENTS_MAX_AGE</code> (120 s por defecto; mínimo efectivo 60 s). Fuera de ventana,
+<strong>401</strong>.</li>
+<li><strong>¿Es auténtico?</strong> <code>verify(body, firma, secreto)</code> con
+<code>hmac.compare_digest</code>. Si falla, <strong>401</strong>. Solo entonces se hace
+<code>json.loads</code>.</li>
+<li><strong>¿Ya se vio?</strong> <code>SeenEvents.add(event_id)</code> responde
+<strong>200 <code>{"status":"duplicate"}</code></strong> sin volver a encolar.</li>
+</ol>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Caso</th><th>Respuesta</th><th>Efecto</th></tr>
+<tr><td>Sin secreto en billing</td><td>500</td><td>Log de warning, ni se mira el cuerpo</td></tr>
+<tr><td>Timestamp viejo o inválido</td><td>401</td><td>Sin firma ni encolado</td></tr>
+<tr><td>Firma inválida</td><td>401</td><td>Sin encolado</td></tr>
+<tr><td>Reenvío del mismo <code>event_id</code></td><td>200 <code>duplicate</code></td><td>No crea otro job</td></tr>
+<tr><td><code>task.completed</code> nuevo</td><td><strong>202</strong></td><td>Inserta un <code>InvoiceJob</code> en la cola local</td></tr>
+<tr><td>Tipo que billing no suscribió</td><td><strong>204</strong></td><td>Se ack-ea: el emisor no reintenta eternamente</td></tr>
+</table>
+
+<p>El tipo desconocido responde 204 <em>a propósito</em>: si un subscriptor no pidió ese
+evento, no debe quedarse reintentando. Y el 202 es rápido: la factura se crea después,
+en el worker, fuera del request HTTP.</p>
+
+<h2 id="idempotencia">7. La idempotencia: memoria primero, UNIQUE después</h2>
+
+<p>Hay dos barreras, con responsabilidades distintas:</p>
+
+<ul>
+<li><code>SeenEvents</code> es un dict con TTL de <code>2 * EVENTS_MAX_AGE</code> y un
+<code>threading.Lock</code>: <code>add()</code> es atómico por proceso y evita encolar dos
+veces el mismo evento mientras el receptor sigue vivo. Es la misma categoría de
+solución que el limitador del login del capítulo 3: rápida, barata y <em>por proceso</em>.</li>
+<li><code>bills.event_id</code> es <strong>UNIQUE</strong>. El worker
+(<code>uv run python -m app.worker</code>) llama a
+<code>create_invoice_from_event()</code>, que comprueba si ya existe factura y, si dos
+corridas llegan al insert a la vez, captura <code>IntegrityError</code>, hace
+<code>rollback</code> y deja un log info. Esa es la garantía real: sobrevive a un reinicio
+del receptor, que borra la memoria de replay.</li>
+</ul>
+
+<pre><code># Las tres llaves que sostienen la garantía
+outbox_events.event_id     UNIQUE   → identidad del evento en el productor
+outbox_deliveries(...)     UNIQUE   → un estado de entrega por subscriptor
+bills.event_id             UNIQUE   → como máximo una factura por evento</code></pre>
+
+<p><code>invoice_jobs.event_id</code> <strong>no</strong> es único a propósito: tras perder
+la memoria de replay pueden existir dos jobs del mismo evento. El test que simula ese
+escenario comprueba que los dos jobs se procesan y que, aun así, queda <strong>una sola
+factura</strong>. El broker no compra idempotencia; la resuelve el dueño de los datos.</p>
+
+<p>Para bases de desarrollo ya existentes, <code>app/migrate_events.py</code> añade la
+columna <code>event_id</code> y crea su índice con
+<code>CREATE UNIQUE INDEX IF NOT EXISTS</code>, sin borrar facturas. En tests, con
+SQLite <code>:memory:</code>, el <code>create_all</code> ya crea el esquema completo.</p>
+
+<h2 id="tests">8. Tests</h2>
+
+<p>Herméticos y sin red real: las llamadas salientes se stubbean pasando un
+<code>http_post</code> falso al dispatcher; el receptor se prueba con
+<code>TestClient</code> y se firma de verdad con <code>sign()</code>. Ningún test levanta
+un uvicorn, necesita billing en pie ni usa el broker. El fixture de billing fija el
+secreto de tests para todas las pruebas y limpia <code>invoice_jobs</code>,
+<code>bills</code> y la memoria de replay antes de cada una.</p>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Suite</th><th>Antes</th><th>Ahora</th><th>Nuevo cubre</th></tr>
+<tr><td>user-service</td><td>32</td><td><strong>32</strong></td><td>Sin cambios en este capítulo</td></tr>
+<tr><td>task-service</td><td>27</td><td><strong>33</strong></td><td>Emisión única con traza, rollback sin evento, firma sobre el cuerpo exacto, receptor caído con backoff y reintento, agotamiento a <code>failed</code>, evento sin subscriptor</td></tr>
+<tr><td>billing-service</td><td>19</td><td><strong>28</strong></td><td>500 sin secreto, 401 por frescura y por firma, 204 desconocido, 202 + 200 duplicate, worker con una factura, pérdida de memoria con <code>UNIQUE</code>, eventos sin actor</td></tr>
+</table>
+
+<pre><code>$ cd user-service     &amp;&amp; uv run pytest -q
+................................                                     [100%]
+$ cd ../task-service  &amp;&amp; uv run pytest -q
+.................................                                    [100%]
+$ cd ../billing-service &amp;&amp; uv run pytest -q
+............................                                         [100%]</code></pre>
+
+<h2 id="estado">9. Estado actual</h2>
+
+<ul>
+<li><strong>Tres servicios</strong> con proyecto <code>uv</code> propio y <strong>tres
+paquetes</strong> editables: observabilidad, cliente del IdP y el nuevo
+<code>microservices-events</code>.</li>
+<li><strong>Suites:</strong> 32/32 · 33/33 · 28/28.</li>
+<li><strong>Flujo completo:</strong> completar la tarea escribe el evento en la misma
+transacción; el cartero lo firma y lo entrega; billing verifica, encola y factura una
+vez. Sin correo, sin broker y sin E2E matando servicios.</li>
+<li><strong>Pendientes:</strong> el capítulo 09 de resiliencia y el b0.10 (RabbitMQ) siguen
+fuera; el <code>log.info("Failed login attempt …")</code> espurio en
+<code>task-service/app/routes_tasks.py</code> sigue sin tocarse a la espera de
+confirmación.</li>
+</ul>
+
+<hr>
+
+<footer>
+<p><em>Nota:</em> el paquete se instaló con
+<code>uv add --editable ../packages/microservices-events</code> desde task-service y
+billing-service. El cartero se ejecuta con
+<code>uv run python -m app.dispatch_outbox</code> desde
+<code>task-service/</code> y el worker con
+<code>uv run python -m app.worker</code> desde <code>billing-service/</code>. Los
+secretos emparejados son <code>BILLING_EVENTS_SECRET</code> y
+<code>TASK_EVENTS_SECRET</code>; el backoff se ajusta con
+<code>EVENTS_BACKOFF</code> y los reintentos con
+<code>EVENTS_MAX_ATTEMPTS</code>.</p>
+</footer>
+
+</article>
+
+</body>
+</html>

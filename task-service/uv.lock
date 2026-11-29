@@ -343,6 +343,23 @@ wheels = [
 ]
 
 [[package]]
+name = "microservices-events"
+version = "0.1.0"
+source = { editable = "../packages/microservices-events" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx2" },
+    { name = "sqlalchemy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx2", specifier = ">=0.1" },
+    { name = "sqlalchemy", specifier = ">=2.0" },
+]
+
+[[package]]
 name = "microservices-observability"
 version = "0.1.0"
 source = { editable = "../packages/microservices-observability" }
@@ -678,6 +695,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx2" },
+    { name = "microservices-events" },
     { name = "microservices-observability" },
     { name = "microservices-user-service-client" },
     { name = "sqlalchemy" },
@@ -693,6 +711,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx2", specifier = ">=0.1" },
+    { name = "microservices-events", editable = "../packages/microservices-events" },
     { name = "microservices-observability", editable = "../packages/microservices-observability" },
     { name = "microservices-user-service-client", editable = "../packages/microservices-user-service-client" },
     { name = "sqlalchemy", specifier = ">=2.0" },

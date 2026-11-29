@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from demo.microservices.events import EventsBase
 from demo.microservices.observability import (
     RequestIdMiddleware,
     add_health,
@@ -14,12 +15,13 @@ from app.routes_tasks import router as tasks_router
 # INFO visible y request_id en cada línea: aquí nacen los warnings de la
 # frontera (paquete microservices-user-service-client) y deben salir con
 # su traza (capítulo 4).
-configure_logging("task-service", LOGGER_NAME)
+configure_logging("task-service", LOGGER_NAME, "events")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    EventsBase.metadata.create_all(engine)
     yield
 
 

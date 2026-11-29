@@ -9,9 +9,8 @@ def _int(name: str, default: int) -> int:
 TOKEN_TTL_MINUTES = _int("TOKEN_TTL_MINUTES", 60)
 TOKEN_TTL_SECONDS = TOKEN_TTL_MINUTES * 60
 
-# Modo de tokens: "jwt" (stateless, verificación local) u "opaque" (el de siempre).
-# TOKEN_MODE = os.environ.get("TOKEN_MODE", "opaque")
-TOKEN_MODE = os.environ.get("TOKEN_MODE", "jwt")
+# Modo de tokens: "opaque" (el de siempre) o "jwt" (stateless, verificación local).
+TOKEN_MODE = os.environ.get("TOKEN_MODE", "opaque")
 
 # JWT RS256: TTL corto porque sin filas no hay revocación (capítulo 10).
 JWT_TTL_MINUTES = _int("JWT_TTL_MINUTES", 15)

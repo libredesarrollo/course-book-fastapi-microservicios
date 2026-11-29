@@ -9,6 +9,7 @@ from app.db import Base, engine, SessionLocal
 from app.deps import get_current_user
 from app.main import app
 from app.models import Task
+from demo.microservices.events import EventsBase, OutboxDelivery, OutboxEvent
 
 ANN = {"id": 7, "name": "Ana Torres", "email": "ana.torres@example.com"}
 
@@ -27,6 +28,17 @@ def seed_tasks(*specs: tuple[int, str, str]) -> None:
         session.query(Task).delete()
         for user_id, title, status in specs:
             session.add(Task(user_id=user_id, title=title, status=status))
+        session.commit()
+    finally:
+        session.close()
+
+
+def clear_outbox() -> None:
+    EventsBase.metadata.create_all(engine)
+    session = SessionLocal()
+    try:
+        session.query(OutboxDelivery).delete()
+        session.query(OutboxEvent).delete()
         session.commit()
     finally:
         session.close()

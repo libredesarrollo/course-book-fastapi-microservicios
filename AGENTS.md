@@ -1,6 +1,6 @@
 # AGENTS.md — demo-microservicios (formato FastAPI)
 
-Reglas del repo y patrones asentados hasta el capítulo 10 (JWT stateless).
+Reglas del repo y patrones asentados hasta el capítulo 11 (colas y eventos).
 
 ## Reglas duras
 
@@ -73,13 +73,46 @@ Reglas del repo y patrones asentados hasta el capítulo 10 (JWT stateless).
   asertar formato exacto): WARNING `Failed login attempt {email, ip,
   account_exists}`, INFO `API token issued/revoked {...}` (en JWT lleva
   `mode:jwt` y `jti`, nunca el token). Nunca la contraseña.
+- Colas y eventos (capítulo 11): `task-service` es el **productor** de
+  `task.completed` y `billing-service` el **receptor**; `user-service` no
+  participa. Sin correo y sin broker: la cola `invoices` es la tabla
+  `invoice_jobs` en la BD de billing.
+  - El evento se graba con `record()` **dentro de la transacción** que completa
+    la tarea (`app/completion.py`); `record()` solo hace `flush`, nunca
+    `commit`. Solo el `PUT` que pasa `pending → completed` emite; un PUT
+    repetido no re-emite. El payload lleva `{task_id, task_title, user_id,
+    actor}` y el `trace_id` sale del `ContextVar` de observabilidad.
+  - El cartero es `cd task-service && uv run python -m app.dispatch_outbox`:
+    llama a `dispatch_pending()` con los `SUBSCRIBERS` de `app/config.py`.
+    Firma el cuerpo crudo con HMAC SHA-256 y manda `X-Event-Signature`,
+    `X-Event-Id`, `X-Event-Type`, `X-Event-Timestamp` y `X-Request-Id`.
+    Una fila por `(evento, subscriptor)` en `outbox_deliveries`; `attempts`
+    antes de enviar, backoff `[10, 30, 120]` (el último se repite),
+    `EVENTS_MAX_ATTEMPTS=5` → `failed`. Sin circuit breaker: un receptor caído
+    es retraso, no pérdida.
+  - El receptor es `POST /api/events` en billing: verifica en orden secreto →
+    frescura (`EVENTS_MAX_AGE=120`) → firma con `hmac.compare_digest` → replay
+    con `SeenEvents` (`threading.Lock`, por proceso). Respuestas: **500** sin
+    secreto, **401** fresco/firma inválida, **200 `{"status":"duplicate"}`**
+    en replay, **202** tipo conocido (encola `InvoiceJob`), **204** desconocido.
+  - Idempotencia real: `bills.event_id UNIQUE` + `IntegrityError` → log info en
+    `create_invoice_from_event()`. `invoice_jobs.event_id` **no** es único a
+    propósito: tras perder la memoria de replay pueden existir dos jobs y aun
+    así una sola factura. `app/migrate_events.py` añade la columna y el índice
+    a BDs de desarrollo sin borrar filas.
+  - Secrets emparejados: `BILLING_EVENTS_SECRET` (task) debe ser igual a
+    `TASK_EVENTS_SECRET` (billing). Otros env: `BILLING_EVENTS_URL`,
+    `BILLING_CHARGE_PER_TASK` (10.0), `INVOICE_JOB_MAX_ATTEMPTS` (3),
+    `EVENTS_TIMEOUT` (3), `EVENTS_MAX_ATTEMPTS` (5), `EVENTS_BACKOFF`.
 
 ## La frontera (patrón central)
 
-Toda la comunicación inter-servicio vive en el **paquete 2**:
+Toda la comunicación **con el IdP** vive en el **paquete 2**:
 `packages/microservices-user-service-client/src/demo/microservices/user_service_client/`.
 Ni `task-service` ni `billing-service` tienen copia local; `deps.py` solo
-llama a `verify_token`. Nada más sabe que existe HTTP.
+llama a `verify_token`. El **paquete 3** (`microservices-events`) es el único
+sitio que sabe HTTP en el camino de eventos; ningún servicio tiene un client
+duplicado para el webhook.
 
 - IdP 401 → 401 local (`Token inválido o expirado`).
 - IdP caído/timeout (`httpx2.ConnectError/ConnectTimeout`) → **503** con el
@@ -94,13 +127,14 @@ llama a `verify_token`. Nada más sabe que existe HTTP.
 
 ## Paquetes internos
 
-Dos proyectos `uv` bajo `packages/`, namespace PEP 420 (`demo/` y
+Tres proyectos `uv` bajo `packages/`, namespace PEP 420 (`demo/` y
 `demo/microservices/` **sin `__init__.py`**; solo las hojas lo llevan):
 
 | paquete | import | depende de |
 | ------- | ------ | ---------- |
 | `microservices-observability` | `demo.microservices.observability` | `starlette` (middleware `X-Request-Id`, health, `configure_logging`, `ContextVar`) |
 | `microservices-user-service-client` | `demo.microservices.user_service_client` | paquete de observabilidad + `fastapi`, `httpx2`, `pyjwt`, `cryptography` |
+| `microservices-events` | `demo.microservices.events` | `fastapi`, `httpx2`, `sqlalchemy`; lo consumen task-service y billing-service |
 
 Instalación editable en cada consumidor:
 `uv add --editable ../packages/<paquete>` desde el directorio del servicio.
@@ -128,8 +162,8 @@ El paquete 2 declara su dependencia del paquete 1 con su propio
 | servicio      | puerto | def                            | puntos de entrada                          |
 | ------------- | ------ | ------------------------------ | ------------------------------------------ |
 | user-service  | 8000   | PBKDF2 (stdlib) + sha256 token | `/api/tokens`, `/api/user`, `/api/jwks.json` |
-| task-service  | 8001   | —                              | `/api/tasks` (CRUD)                        |
-| billing-service | 8002 | —                              | `/api/bills` (CRUD)                        |
+| task-service  | 8001   | productor del outbox           | `/api/tasks` (CRUD), CLI `app.dispatch_outbox` |
+| billing-service | 8002 | receptor del webhook           | `/api/bills` (CRUD), `POST /api/events`, CLI `app.worker` |
 
 Seed: `uv run python -m app.seed` desde `user-service/` —
 ana.torres@example.com y luis.ramirez@example.com / `password`.
@@ -138,8 +172,8 @@ ana.torres@example.com y luis.ramirez@example.com / `password`.
 
 ```bash
 cd user-service && uv run pytest          # 32 tests
-cd task-service && uv run pytest          # 27 tests
-cd billing-service && uv run pytest       # 19 tests
+cd task-service && uv run pytest          # 33 tests
+cd billing-service && uv run pytest       # 28 tests
 
 cd user-service && uv add 'pyjwt>=2.8' 'cryptography>=42'
 cd packages/microservices-user-service-client && uv add 'pyjwt>=2.8' 'cryptography>=42'
@@ -148,4 +182,7 @@ cd user-service && uv run python -m app.jwt_keys
 uv run uvicorn app.main:app --port 8000   # IdP (desde user-service/)
 uv run uvicorn app.main:app --port 8001   # tareas (desde task-service/)
 uv run uvicorn app.main:app --port 8002   # facturas (desde billing-service/)
+
+cd task-service && uv run python -m app.dispatch_outbox   # reparte el outbox
+cd billing-service && uv run python -m app.worker         # drena invoice_jobs
 ```

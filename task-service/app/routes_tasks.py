@@ -3,10 +3,12 @@ from fastapi import APIRouter, Depends, HTTPException
 import logging
 from sqlalchemy.orm import Session
 
+from app.completion import complete_task
 from app.db import get_db
 from app.deps import get_current_user
-from app.models import STATUS_PENDING, Task, STATUSES
+from app.models import STATUS_COMPLETED, STATUS_PENDING, Task, STATUSES
 from app.schemas import TaskCreate, TaskOut, TaskUpdate, normalize_status
+from demo.microservices.observability import request_id
 from typing import Any
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -82,9 +84,14 @@ def update_task(
     db: Session = Depends(get_db),
 ) -> Task:
     task = find_owned(task_id, current_user, db)
-    if payload.title is not None:
-        task.title = payload.title
-    task.status = normalize_status(payload.status, task.status)
+    status = normalize_status(payload.status, task.status)
+    if status == STATUS_COMPLETED:
+        # La tarea y su evento viven en el mismo commit.
+        complete_task(db, task, current_user, request_id.get(), payload.title)
+    else:
+        if payload.title is not None:
+            task.title = payload.title
+        task.status = status
     db.commit()
     db.refresh(task)
     return task
