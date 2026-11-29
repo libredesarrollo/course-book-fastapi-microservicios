@@ -5,10 +5,12 @@ os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 import pytest
 from fastapi.testclient import TestClient
 
+from app import config
 from app.db import Base, engine, SessionLocal
 from app.deps import get_current_user
+from app.events import seen
 from app.main import app
-from app.models import Bill
+from app.models import Bill, InvoiceJob
 
 ANN = {"id": 7, "name": "Ana Torres", "email": "ana.torres@example.com"}
 
@@ -30,6 +32,32 @@ def seed_bills(*specs: tuple[int, str, float, str]) -> None:
         session.commit()
     finally:
         session.close()
+
+
+def clear_event_data() -> None:
+    Base.metadata.create_all(engine)
+    session = SessionLocal()
+    try:
+        session.query(InvoiceJob).delete()
+        session.query(Bill).delete()
+        session.commit()
+    finally:
+        session.close()
+
+
+@pytest.fixture(autouse=True)
+def events_secret(monkeypatch):
+    # El entorno de tests no define la clave; cada test la tiene garantizada
+    # salvo el que la vacía a propósito para comprobar el 500.
+    monkeypatch.setattr(config, "TASK_EVENTS_SECRET", "secreto-task-billing-local")
+
+
+@pytest.fixture(autouse=True)
+def clean_events():
+    seen.clear()
+    clear_event_data()
+    yield
+    seen.clear()
 
 
 def client_for(user: dict) -> TestClient:

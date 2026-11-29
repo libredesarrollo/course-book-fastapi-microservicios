@@ -9,17 +9,20 @@ from demo.microservices.observability import (
 )
 from demo.microservices.user_service_client import LOGGER_NAME
 from app.db import Base, engine
+from app.migrate_events import ensure_event_column
 from app.routes_bills import router as bills_router
+from app.routes_events import router as events_router
 
 # INFO visible y request_id en cada línea: aquí nacen los warnings de la
 # frontera (paquete microservices-user-service-client) y deben salir con
 # su traza (capítulo 4).
-configure_logging("billing-service", LOGGER_NAME)
+configure_logging("billing-service", LOGGER_NAME, "events")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    ensure_event_column(engine)
     yield
 
 
@@ -31,4 +34,5 @@ app = FastAPI(
 )
 app.add_middleware(RequestIdMiddleware)
 app.include_router(bills_router)
+app.include_router(events_router)
 add_health(app, "billing-service")
