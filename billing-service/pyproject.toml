@@ -11,6 +11,7 @@ dependencies = [
     "microservices-observability",
     "microservices-user-service-client",
     "microservices-events",
+    "pika>=1.3",
 ]
 
 [dependency-groups]

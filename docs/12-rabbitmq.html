@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RabbitMQ: la misma cola, ahora con broker de verdad</title>
+</head>
+<body>
+
+<article>
+
+<header>
+<h1>RabbitMQ: la misma cola, ahora con broker de verdad</h1>
+
+<p><strong>Resumen:</strong> en el capítulo 11 la cola de facturas era una tabla
+<code>invoice_jobs</code> en la SQLite de billing-service y el worker la drenaba a mano.
+Aquí el trabajo viaja por RabbitMQ. El contrato no cambia: entrega
+<em>at-least-once</em>, reintentos con backoff y una sola factura por evento. Lo único que
+cambia es el transporte: una llave de entorno elige entre la tabla local y el broker.
+El outbox, el webhook firmado y la idempotencia del receptor quedan intactos.</p>
+
+<p>Referencia de la serie Laravel: <code>laravel/docs/12-rabbitmq.html</code>. Solo se
+leyó; <code>laravel/</code> no se tocó. Toda la implementación está en la app FastAPI.</p>
+</header>
+
+<nav>
+<h2>Contenido</h2>
+<ol>
+<li><a href="#cambia">Lo que cambia y lo que no</a></li>
+<li><a href="#broker">El broker: docker compose en la raíz</a></li>
+<li><a href="#driver">El driver: <code>uv add pika</code></a></li>
+<li><a href="#swap">El swap: una llave de entorno</a></li>
+<li><a href="#declaracion">Auto-declaración, reintentos y cola de fallidos</a></li>
+<li><a href="#verificacion">Verificación real: cuatro saltos hasta la factura</a></li>
+<li><a href="#redelivery">El mensaje vuelve cuando el consumidor muere</a></li>
+<li><a href="#idempotencia">La idempotencia no se compra; se mantiene</a></li>
+<li><a href="#tests">Tests herméticos</a></li>
+<li><a href="#comandos">Comandos usados</a></li>
+</ol>
+</nav>
+
+<hr>
+
+<h2 id="cambia">1. Lo que cambia y lo que no</h2>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Queda igual</th><th>Cambia</th></tr>
+<tr><td>El evento <code>task.completed</code> nace en la transacción de la tarea</td><td>El trabajo de factura viaja por AMQP en vez de vivir en <code>invoice_jobs</code></td></tr>
+<tr><td>El cartero HTTP: <code>uv run python -m app.dispatch_outbox</code> firma con HMAC</td><td><code>QUEUE_BACKEND=rabbitmq</code> en billing-service</td></tr>
+<tr><td><code>POST /api/events</code>: secreto, frescura, firma y replay</td><td>El worker drena la cola del broker y hace ack manual</td></tr>
+<tr><td><code>create_invoice_from_event()</code> y <code>bills.event_id UNIQUE</code></td><td>Los reintentos se materializan como colas con TTL y dead-letter</td></tr>
+<tr><td>La política de cada servicio y los tres paquetes editables</td><td>Una dependencia nueva: <code>pika</code></td></tr>
+</table>
+
+<p>La tesis es la misma que en la serie: al tener ya un contrato de colas, cambiar el
+transporte no debe tocar el dominio. Aquí <code>routes_events.py</code> pasa a llamar a
+<code>enqueue()</code> en vez de insertar el <code>InvoiceJob</code> a mano, y
+<code>worker.py</code> elige el backend en <code>main()</code>. La función que crea la
+factura no sabe si el mensaje vino de SQLite o de RabbitMQ.</p>
+
+<h2 id="broker">2. El broker: docker compose en la raíz</h2>
+
+<p>Archivo nuevo <code>docker-compose.yml</code> en la raíz del repo (fuera de
+<code>laravel/</code>):</p>
+
+<pre><code>services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: demo-rabbitmq
+    ports:
+      - "5672:5672"      # AMQP
+      - "15672:15672"    # management UI (guest/guest)
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+volumes:
+  rabbitmq-data:</code></pre>
+
+<p>Comandos ejecutados (Docker Desktop estaba apagado y se arrancó antes):</p>
+
+<pre><code>$ open -a Docker
+$ docker compose up -d
+ Container demo-rabbitmq Starting
+ Container demo-rabbitmq Started
+
+$ docker compose ps
+NAME            IMAGE                   STATUS
+demo-rabbitmq   rabbitmq:4-management   Up (health: starting)
+
+$ docker exec demo-rabbitmq rabbitmq-diagnostics -q ping
+Ping succeeded</code></pre>
+
+<p>La management UI queda en <code>http://127.0.0.1:15672</code> (guest/guest). El broker
+sigue en pie al terminar esta sesión; el sqlite de desarrollo de billing también quedó con
+las facturas de la verificación.</p>
+
+<h2 id="driver">3. El driver: <code>uv add pika</code></h2>
+
+<p>En Python el equivalente del paquete Composer del driver es <code>pika</code>. Solo lo
+necesita billing-service, que es el único servicio con cola de trabajos en esta versión
+del demo (no portamos el correo del capítulo 11, así que task-service no tiene cola
+<code>mails</code> propia). Instalación desde el directorio del servicio:</p>
+
+<pre><code>$ cd billing-service &amp;&amp; uv add 'pika&gt;=1.3'
+Resolved 40 packages in 616ms
+Prepared 1 package in 200ms
+Installed 1 package in 3ms
+ + pika==1.5.0</code></pre>
+
+<p><code>pyproject.toml</code> quedó con <code>"pika&gt;=1.3"</code> en
+<code>dependencies</code> y el lockfile actualizado. En <code>app/rabbitmq.py</code> el
+import es diferido: con <code>QUEUE_BACKEND=database</code> la app arranca igual aunque
+no haya broker en pie.</p>
+
+<h2 id="swap">4. El swap: una llave de entorno</h2>
+
+<pre><code># billing-service/app/config.py
+QUEUE_BACKEND = os.environ.get("QUEUE_BACKEND", "database")
+RABBITMQ_HOST = os.environ.get("RABBITMQ_HOST", "127.0.0.1")
+RABBITMQ_PORT = int(os.environ.get("RABBITMQ_PORT", "5672"))
+RABBITMQ_USER = os.environ.get("RABBITMQ_USER", "guest")
+RABBITMQ_PASSWORD = os.environ.get("RABBITMQ_PASSWORD", "guest")
+RABBITMQ_VHOST = os.environ.get("RABBITMQ_VHOST", "/")
+RABBITMQ_QUEUE = os.environ.get("RABBITMQ_QUEUE", "invoices")
+INVOICE_JOB_BACKOFF = tuple(
+    int(step) for step in os.environ.get("INVOICE_JOB_BACKOFF", "10,30").split(",")
+)</code></pre>
+
+<p>El productor tiene un solo punto de entrada:</p>
+
+<pre><code># billing-service/app/queue.py
+def enqueue(db, event_id, payload, *, connection_factory=None):
+    if config.QUEUE_BACKEND == "rabbitmq":
+        body = json.dumps({"event_id": event_id, "payload": payload}, ensure_ascii=False).encode()
+        publish(body, event_id, connection_factory=connection_factory)
+        return
+
+    db.add(
+        InvoiceJob(
+            event_id=event_id,
+            payload=json.dumps(payload, ensure_ascii=False),
+            status="pending",
+            attempts=0,
+            available_at=events_utcnow(),
+        )
+    )
+    db.commit()</code></pre>
+
+<p>Y el receptor apenas cambió una línea: antes construía el <code>InvoiceJob</code> en la
+ruta, ahora llama a <code>enqueue(db, event_id, context["payload"])</code> y devuelve el
+mismo <strong>202</strong>. El worker mantiene <code>run_pending()</code> para la tabla y
+solo decide en <code>main()</code>:</p>
+
+<pre><code>def main() -&gt; None:
+    if config.QUEUE_BACKEND == "rabbitmq":
+        from app.rabbitmq import consume_pending
+
+        print(f"Jobs procesados desde RabbitMQ: {consume_pending(create_invoice_from_event)}")
+        return
+
+    db = SessionLocal()
+    try:
+        print(f"Jobs procesados: {run_pending(db)}")
+    finally:
+        db.close()</code></pre>
+
+<p>Volver al mundo del capítulo 11 es cambiar la llave a
+<code>QUEUE_BACKEND=database</code>: la tabla y su worker siguen ahí. No hay exporters,
+ni interfaces nuevas en el dominio, ni un solo cambio en el firmador del webhook.</p>
+
+<h2 id="declaracion">5. Auto-declaración, reintentos y cola de fallidos</h2>
+
+<p>No se pre-crean colas a mano. Al publicar o al drenar se declaran las colas como
+<strong>durable</strong>, igual que hace el driver de la serie. Además se declara un
+exchange directo <code>invoices.dlx</code> y, por cada paso del backoff, una cola lateral
+con TTL que dead-lettera de vuelta a <code>invoices</code>:</p>
+
+<pre><code>def declare(channel):
+    queue = config.RABBITMQ_QUEUE
+    channel.exchange_declare(exchange=EXCHANGE, exchange_type="direct", durable=True)
+    channel.queue_declare(queue=queue, durable=True)
+    channel.queue_bind(queue=queue, exchange=EXCHANGE, routing_key=queue)
+    channel.queue_declare(queue=FAILED_QUEUE, durable=True)
+    for delay in config.INVOICE_JOB_BACKOFF:
+        ms = delay * 1000
+        channel.queue_declare(
+            queue=f"{queue}.delay.{ms}",
+            durable=True,
+            arguments={
+                "x-message-ttl": ms,
+                "x-dead-letter-exchange": EXCHANGE,
+                "x-dead-letter-routing-key": queue,
+            },
+        )</code></pre>
+
+<p>El worker toma mensajes con <code>basic_get(auto_ack=False)</code>, llama al handler con
+una sesión propia y confirma con <code>basic_ack</code> solo si no hubo excepción. Si el
+handler falla, el mensaje se republica con el header <code>attempts</code> incrementado:
+a la cola <code>invoices.delay.10000</code> o <code>invoices.delay.30000</code> según el
+intento, y a <code>invoices.failed</code> cuando se agota
+<code>INVOICE_JOB_MAX_ATTEMPTS</code> (3). Los dos niveles siguen separados: el contador
+de intentos viaja en el header del mensaje; la redelivery del broker es asunto del broker.</p>
+
+<p>Colas tal como quedaron en el broker después del flujo real:</p>
+
+<pre><code>$ docker exec demo-rabbitmq rabbitmqctl list_queues --quiet name messages_ready messages_unacknowledged
+name                    messages_ready  messages_unacknowledged
+invoices.failed         0               0
+invoices.delay.30000    0               0
+mails                   2               0
+invoices                1               0
+invoices.delay.10000    0               0</code></pre>
+
+<p>La cola <code>mails</code> con dos mensajes ya estaba en el volumen del broker antes de
+esta prueba y no se borró. En esta app FastAPI nadie publica ahí: no portamos el correo
+del capítulo 11.</p>
+
+<h2 id="verificacion">6. Verificación real: cuatro saltos hasta la factura</h2>
+
+<p>Los puertos 8000/8001/8002 ya estaban ocupados por otros procesos en la máquina, así
+que la prueba se hizo en 8100/8101/8102 con las URL declaradas por entorno. billing
+arrancó con <code>QUEUE_BACKEND=rabbitmq</code>:</p>
+
+<pre><code>cd user-service    &amp;&amp; uv run uvicorn app.main:app --port 8100
+cd task-service    &amp;&amp; USER_SERVICE_URL=http://127.0.0.1:8100 \
+                      BILLING_EVENTS_URL=http://127.0.0.1:8102/api/events \
+                      uv run uvicorn app.main:app --port 8101
+cd billing-service &amp;&amp; USER_SERVICE_URL=http://127.0.0.1:8100 \
+                      QUEUE_BACKEND=rabbitmq \
+                      uv run uvicorn app.main:app --port 8102</code></pre>
+
+<p>1. Login opaco y tarea completada (el evento nace en la transacción, igual que en el
+capítulo 11):</p>
+
+<pre><code>$ curl -s -X POST http://127.0.0.1:8100/api/tokens -H 'Content-Type: application/json' \
+    -d '{"email":"ana.torres@example.com","password":"password"}'
+{"token":"...","token_type":"Bearer","expires_at":"...","user":{...}}
+
+$ curl -s -X POST http://127.0.0.1:8101/api/tasks -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" -d '{"title":"Informe RabbitMQ"}'
+{"id":7,"user_id":1,"title":"Informe RabbitMQ","status":"pending",...}
+
+$ curl -s -X PUT http://127.0.0.1:8101/api/tasks/7 -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" -d '{"status":"completed"}'
+{"id":7,"user_id":1,"title":"Informe RabbitMQ","status":"completed",...}</code></pre>
+
+<p>El log de task-service confirmó el evento en el outbox con su
+<code>trace_id</code>:</p>
+
+<pre><code>INFO:task-service:Tarea completada; evento en el outbox {"task_id": 7, "user_id": 1, "trace_id": "..."}</code></pre>
+
+<p>2. El cartero, sin cambios, cruza el webhook firmado:</p>
+
+<pre><code>$ cd task-service &amp;&amp; BILLING_EVENTS_URL=http://127.0.0.1:8102/api/events \
+    uv run python -m app.dispatch_outbox
+Entregas realizadas: 1
+
+# en billing: POST /api/events → 202 Accepted, mensaje en `invoices`</code></pre>
+
+<p>3. El worker con el backend nuevo drena el broker:</p>
+
+<pre><code>$ cd billing-service &amp;&amp; QUEUE_BACKEND=rabbitmq uv run python -m app.worker
+Jobs procesados desde RabbitMQ: 1</code></pre>
+
+<p>4. La factura aparece en la base de billing y la cola queda vacía:</p>
+
+<pre><code>$ uv run python -c "import sqlite3; c=sqlite3.connect('database.sqlite'); \
+    print(c.execute('select id, task_id, task_title, amount, event_id from bills order by id desc limit 1').fetchall())"
+[(5, 7, 'Informe RabbitMQ', 10.0, '0c2f7f4f-086c-423d-954e-92386dd4e40a')]
+
+invoices    0    0</code></pre>
+
+<p>Los tres servicios se apagaron al terminar; el contenedor del broker se dejó en pie.</p>
+
+<h2 id="redelivery">7. El mensaje vuelve cuando el consumidor muere</h2>
+
+<p>El contrato <em>at-least-once</em> se comprobó contra el broker real: se publicó un
+mensaje de prueba, un consumidor lo tomó sin hacer ack y terminó, y RabbitMQ lo devolvió a
+<code>ready</code> al cerrarse la conexión.</p>
+
+<pre><code>$ QUEUE_BACKEND=rabbitmq uv run python -c \
+    'from app.queue import enqueue; enqueue(None, "evt-redelivery", {"task_id": 7, "task_title": "Informe RabbitMQ", "user_id": 1, "actor": {"id": 1}})'
+invoices    1    0
+
+$ QUEUE_BACKEND=rabbitmq uv run python - &lt;&lt;'PY'
+from app.rabbitmq import connect
+connection = connect()
+channel = connection.channel()
+method, props, body = channel.basic_get(queue="invoices", auto_ack=False)
+print("tomado sin ack:", bool(body))
+PY
+tomado sin ack: True
+
+$ docker exec demo-rabbitmq rabbitmqctl list_queues --quiet name messages_ready messages_unacknowledged
+invoices    1    0
+
+$ QUEUE_BACKEND=rabbitmq uv run python -m app.worker
+Jobs procesados desde RabbitMQ: 1</code></pre>
+
+<p>El worker normal lo procesó y creó la factura <code>evt-redelivery</code> (id 6). Nótese
+que no hubo que tocar el <code>attempts</code> del mensaje: la redelivery es del broker,
+no del job. En la suite hay un test con canal falso que simula dos entregas del mismo
+<code>event_id</code> y comprueba que acaban en una sola factura.</p>
+
+<h2 id="idempotencia">8. La idempotencia no se compra; se mantiene</h2>
+
+<p><code>bills.event_id</code> sigue siendo <strong>UNIQUE</strong> y
+<code>create_invoice_from_event()</code> sigue capturando <code>IntegrityError</code> con
+log info y <code>rollback</code>. El broker entrega una o dos veces según le convenga; la
+responsabilidad de "una sola factura" la carga el dueño de los datos, igual que con la
+tabla <code>invoice_jobs</code>. El anti-replay <code>SeenEvents</code> sigue siendo por
+proceso y no es la garantía.</p>
+
+<p>El webhook <code>outbox:dispatch</code> no se migró a un exchange AMQP: sigue siendo
+HTTP con HMAC y con sus propios reintentos (<code>10,30,120</code> s). Publicar el outbox
+directamente en el broker sería otro capítulo: ahí sí cambiaría el paquete
+<code>microservices-events</code>.</p>
+
+<h2 id="tests">9. Tests herméticos</h2>
+
+<p>El broker no hace falta para correr las suites. El canal de RabbitMQ se sustituye por
+un <code>FakeChannel</code> que registra declaraciones, publicaciones y acks; el
+<code>connection_factory</code> se inyecta en <code>publish()</code> y
+<code>consume_pending()</code>. Se probaron seis casos nuevos: encolar no crea job local,
+el webhook publica cuando el backend es rabbitmq, el worker hace ack y factura, el fallo
+publica en la cola de espera con <code>attempts=1</code>, el agotamiento va a
+<code>invoices.failed</code> y la redelivery no duplica la factura.</p>
+
+<pre><code>$ cd user-service     &amp;&amp; uv run pytest -q
+................................                                     [100%]
+$ cd ../task-service  &amp;&amp; uv run pytest -q
+.................................                                    [100%]
+$ cd ../billing-service &amp;&amp; uv run pytest -q
+..................................                                   [100%]</code></pre>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Suite</th><th>Capítulo 11</th><th>Ahora</th></tr>
+<tr><td>user-service</td><td>32</td><td><strong>32</strong></td></tr>
+<tr><td>task-service</td><td>33</td><td><strong>33</strong></td></tr>
+<tr><td>billing-service</td><td>28</td><td><strong>34</strong> (6 nuevos de RabbitMQ)</td></tr>
+</table>
+
+<h2 id="comandos">10. Comandos usados</h2>
+
+<pre><code># Broker (raíz del repo)
+open -a Docker
+docker compose up -d
+docker compose ps
+docker exec demo-rabbitmq rabbitmq-diagnostics -q ping
+docker exec demo-rabbitmq rabbitmqctl list_queues --quiet name messages_ready messages_unacknowledged
+
+# Dependencia y suites
+cd billing-service &amp;&amp; uv add 'pika&gt;=1.3'
+cd user-service     &amp;&amp; uv run pytest -q
+cd task-service     &amp;&amp; uv run pytest -q
+cd billing-service &amp;&amp; uv run pytest -q
+
+# Servicios (la prueba usó 810x; en el día a día son 800x)
+cd user-service    &amp;&amp; uv run uvicorn app.main:app --port 8100
+cd task-service    &amp;&amp; USER_SERVICE_URL=http://127.0.0.1:8100 \
+                      BILLING_EVENTS_URL=http://127.0.0.1:8102/api/events \
+                      uv run uvicorn app.main:app --port 8101
+cd billing-service &amp;&amp; USER_SERVICE_URL=http://127.0.0.1:8100 \
+                      QUEUE_BACKEND=rabbitmq \
+                      uv run uvicorn app.main:app --port 8102
+
+# Cartero (HTTP, sin cambios) y worker (ahora con broker)
+cd task-service    &amp;&amp; uv run python -m app.dispatch_outbox
+cd billing-service &amp;&amp; QUEUE_BACKEND=rabbitmq uv run python -m app.worker
+
+# Vuelta atrás al capítulo 11
+cd billing-service &amp;&amp; QUEUE_BACKEND=database uv run python -m app.worker</code></pre>
+
+<hr>
+
+<footer>
+<p><em>Nota:</em> <code>QUEUE_BACKEND</code> vale <code>database</code> por defecto, así
+que el flujo del capítulo 11 sigue funcionando sin Docker. Para rabbitmq se declaran
+además <code>RABBITMQ_HOST</code>, <code>RABBITMQ_PORT</code>,
+<code>RABBITMQ_USER</code>, <code>RABBITMQ_PASSWORD</code>,
+<code>RABBITMQ_VHOST</code>, <code>RABBITMQ_QUEUE</code>,
+<code>INVOICE_JOB_BACKOFF</code> e <code>INVOICE_JOB_MAX_ATTEMPTS</code>. Los secretos
+del webhook siguen emparejados: <code>BILLING_EVENTS_SECRET</code> =
+<code>TASK_EVENTS_SECRET</code>.</p>
+</footer>
+
+</article>
+
+</body>
+</html>

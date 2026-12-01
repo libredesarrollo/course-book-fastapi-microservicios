@@ -50,6 +50,12 @@ def run_pending(db: Session, handler: Handler = create_invoice_from_event) -> in
 
 
 def main() -> None:
+    if config.QUEUE_BACKEND == "rabbitmq":
+        from app.rabbitmq import consume_pending
+
+        print(f"Jobs procesados desde RabbitMQ: {consume_pending(create_invoice_from_event)}")
+        return
+
     db = SessionLocal()
     try:
         print(f"Jobs procesados: {run_pending(db)}")

@@ -1,5 +1,3 @@
-import json
-
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
@@ -7,8 +5,7 @@ from sqlalchemy.orm import Session
 from app import config
 from app.db import get_db
 from app.events import seen
-from app.models import InvoiceJob
-from demo.microservices.events import events_utcnow
+from app.queue import enqueue
 from demo.microservices.events.receiver import verify_event
 
 router = APIRouter(prefix="/api", tags=["events"])
@@ -27,14 +24,5 @@ async def receive_event(request: Request, db: Session = Depends(get_db)) -> Resp
     if context["type"] != "task.completed":
         return Response(status_code=204)
 
-    db.add(
-        InvoiceJob(
-            event_id=event_id,
-            payload=json.dumps(context["payload"], ensure_ascii=False),
-            status="pending",
-            attempts=0,
-            available_at=events_utcnow(),
-        )
-    )
-    db.commit()
+    enqueue(db, event_id, context["payload"])
     return JSONResponse({"received": True, "event_id": event_id}, status_code=202)

@@ -1,6 +1,6 @@
 # AGENTS.md — demo-microservicios (formato FastAPI)
 
-Reglas del repo y patrones asentados hasta el capítulo 11 (colas y eventos).
+Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + RabbitMQ).
 
 ## Reglas duras
 
@@ -75,8 +75,8 @@ Reglas del repo y patrones asentados hasta el capítulo 11 (colas y eventos).
   `mode:jwt` y `jti`, nunca el token). Nunca la contraseña.
 - Colas y eventos (capítulo 11): `task-service` es el **productor** de
   `task.completed` y `billing-service` el **receptor**; `user-service` no
-  participa. Sin correo y sin broker: la cola `invoices` es la tabla
-  `invoice_jobs` en la BD de billing.
+  participa. Sin correo; la cola de facturas es la tabla `invoice_jobs` en la BD
+  de billing, o RabbitMQ si `QUEUE_BACKEND=rabbitmq` (capítulo 12).
   - El evento se graba con `record()` **dentro de la transacción** que completa
     la tarea (`app/completion.py`); `record()` solo hace `flush`, nunca
     `commit`. Solo el `PUT` que pasa `pending → completed` emite; un PUT
@@ -94,7 +94,8 @@ Reglas del repo y patrones asentados hasta el capítulo 11 (colas y eventos).
     frescura (`EVENTS_MAX_AGE=120`) → firma con `hmac.compare_digest` → replay
     con `SeenEvents` (`threading.Lock`, por proceso). Respuestas: **500** sin
     secreto, **401** fresco/firma inválida, **200 `{"status":"duplicate"}`**
-    en replay, **202** tipo conocido (encola `InvoiceJob`), **204** desconocido.
+    en replay, **202** tipo conocido (encola la factura en tabla o broker),
+    **204** desconocido.
   - Idempotencia real: `bills.event_id UNIQUE` + `IntegrityError` → log info en
     `create_invoice_from_event()`. `invoice_jobs.event_id` **no** es único a
     propósito: tras perder la memoria de replay pueden existir dos jobs y aun
@@ -104,6 +105,26 @@ Reglas del repo y patrones asentados hasta el capítulo 11 (colas y eventos).
     `TASK_EVENTS_SECRET` (billing). Otros env: `BILLING_EVENTS_URL`,
     `BILLING_CHARGE_PER_TASK` (10.0), `INVOICE_JOB_MAX_ATTEMPTS` (3),
     `EVENTS_TIMEOUT` (3), `EVENTS_MAX_ATTEMPTS` (5), `EVENTS_BACKOFF`.
+- RabbitMQ (capítulo 12): `QUEUE_BACKEND=database` (default) o `rabbitmq`,
+  decidido en billing-service. `app/queue.py` es el único punto de encolado y
+  `app/rabbitmq.py` el transporte con `pika` (import diferido). `routes_events.py`
+  y `create_invoice_from_event()` no cambian según el backend; `worker.py` solo
+  elige en `main()`.
+  - `docker-compose.yml` en la **raíz** con `rabbitmq:4-management` (5672 y
+    15672, guest/guest). El broker se levanta con `docker compose up -d`; los
+    tests NUNCA lo necesitan: inyectan un `FakeChannel` por
+    `connection_factory`.
+  - Colas auto-declaradas durable: `invoices`, `invoices.failed`, el exchange
+    `invoices.dlx` y `invoices.delay.<ms>` con `x-message-ttl` +
+    dead-letter a `invoices`. `INVOICE_JOB_BACKOFF` (10,30 s) y
+    `INVOICE_JOB_MAX_ATTEMPTS` (3) gobiernan los reintentos; el contador viaja
+    en el header `attempts`.
+  - `basic_get(auto_ack=False)` + `basic_ack` solo si el handler no falla. Si el
+    consumidor muere sin ack, RabbitMQ devuelve el mensaje a `ready`: es
+    redelivery del broker y NO incrementa `attempts`. La idempotencia sigue en
+    `bills.event_id UNIQUE`; el broker no la compra.
+  - El cartero HTTP no se migró a AMQP: `dispatch_outbox` sigue firmando con
+    HMAC. Config del broker: `RABBITMQ_HOST/PORT/USER/PASSWORD/VHOST/QUEUE`.
 
 ## La frontera (patrón central)
 
@@ -148,7 +169,7 @@ El paquete 2 declara su dependencia del paquete 1 con su propio
   TestClient de dev; pydantic `EmailStr` necesita `email-validator`.
 - SQLAlchemy 2.0 con `sqlalchemy.orm.Mapped/mapped_column`; `create_engine`
   con `check_same_thread: False`, y `StaticPool` para `:memory:` en tests
-  (ver `*/app/db.py`).
+  (ver `*/app/db.py`). `pika>=1.3` solo en billing-service para el broker.
 - Tests: pytest + TestClient **de FastAPI** (starlette), sin servers en pie.
   En `user-service`, BD `:memory:` por `DATABASE_URL` fijada en tests.
   La identidad sale de `app.dependency_overrides`; el IdP se stubbia
@@ -173,7 +194,7 @@ ana.torres@example.com y luis.ramirez@example.com / `password`.
 ```bash
 cd user-service && uv run pytest          # 32 tests
 cd task-service && uv run pytest          # 33 tests
-cd billing-service && uv run pytest       # 28 tests
+cd billing-service && uv run pytest       # 34 tests
 
 cd user-service && uv add 'pyjwt>=2.8' 'cryptography>=42'
 cd packages/microservices-user-service-client && uv add 'pyjwt>=2.8' 'cryptography>=42'
@@ -185,4 +206,8 @@ uv run uvicorn app.main:app --port 8002   # facturas (desde billing-service/)
 
 cd task-service && uv run python -m app.dispatch_outbox   # reparte el outbox
 cd billing-service && uv run python -m app.worker         # drena invoice_jobs
+
+docker compose up -d                                     # broker (desde la raíz)
+cd billing-service && uv add 'pika>=1.3'                 # driver AMQP
+cd billing-service && QUEUE_BACKEND=rabbitmq uv run python -m app.worker
 ```

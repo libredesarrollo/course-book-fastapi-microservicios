@@ -2,7 +2,8 @@
 
 El mismo proyecto de la serie, escrito en FastAPI. Tres servicios, tres paquetes
 internos, tokens opacos o JWT RS256 (stateless) según `TOKEN_MODE`, y eventos
-`task.completed` repartidos por outbox y webhook firmado.
+`task.completed` repartidos por outbox y webhook firmado. La cola de facturas puede
+correr sobre SQLite o sobre RabbitMQ (`QUEUE_BACKEND`).
 
 ## Servicios
 
@@ -46,10 +47,15 @@ Seed: `cd user-service && uv run python -m app.seed`
 (ana.torres@example.com y luis.ramirez@example.com / password).
 
 ```bash
-# Reparto del outbox y cola de facturas (sin broker, sin scheduler)
+# Reparto del outbox (HTTP firmado, sin cambios) y cola de facturas
 cd task-service && uv run python -m app.dispatch_outbox
-cd billing-service && uv run python -m app.worker
+cd billing-service && uv run python -m app.worker              # SQLite por defecto
+cd billing-service && QUEUE_BACKEND=rabbitmq uv run python -m app.worker
 ```
+
+El broker se levanta desde la raíz con `docker compose up -d` (UI en
+`http://127.0.0.1:15672`, guest/guest). Sin Docker, `QUEUE_BACKEND=database` sigue
+drenando `invoice_jobs` igual que en el capítulo 11.
 
 ## Flujo de una sesión
 
@@ -120,6 +126,29 @@ Los secretos deben coincidir: `BILLING_EVENTS_SECRET` en task-service =
 `EVENTS_MAX_ATTEMPTS` (5), `EVENTS_BACKOFF` (`10,30,120`),
 `BILLING_CHARGE_PER_TASK` (10.0) e `INVOICE_JOB_MAX_ATTEMPTS` (3).
 
+## RabbitMQ (capítulo 12)
+
+El mismo contrato de colas con un broker real. `QUEUE_BACKEND` decide el transporte
+en billing-service: `database` (default) usa la tabla `invoice_jobs`; `rabbitmq`
+publica en la cola durable `invoices` con `pika` y el worker hace ack manual. No
+toca el outbox ni el webhook HMAC: `dispatch_outbox` sigue siendo HTTP. Los
+reintentos se materializan como `invoices.delay.10000` / `.delay.30000` (TTL +
+dead-letter) y, agotados los intentos, `invoices.failed`. La idempotencia sigue en
+`bills.event_id UNIQUE`.
+
+```bash
+cd billing-service && uv add 'pika>=1.3'
+docker compose up -d                             # raíz del repo; rabbitmq:4-management
+QUEUE_BACKEND=rabbitmq uv run uvicorn app.main:app --port 8002
+QUEUE_BACKEND=rabbitmq uv run python -m app.worker
+docker exec demo-rabbitmq rabbitmqctl list_queues --quiet name messages_ready messages_unacknowledged
+```
+
+Config del broker: `RABBITMQ_HOST` (127.0.0.1), `RABBITMQ_PORT` (5672),
+`RABBITMQ_USER`/`RABBITMQ_PASSWORD` (guest/guest), `RABBITMQ_VHOST` (`/`),
+`RABBITMQ_QUEUE` (`invoices`) e `INVOICE_JOB_BACKOFF` (`10,30`). Los tests no
+necesitan Docker: inyectan un canal falso en `publish()` y `consume_pending()`.
+
 ## Docs de la serie
 
 - `docs/01-estructura-base.html` — capítulo 1: dos servicios y tokens opacos.
@@ -131,6 +160,8 @@ Los secretos deben coincidir: `BILLING_EVENTS_SECRET` en task-service =
   local, con todos los comandos `uv` usados.
 - `docs/11-colas-y-eventos.html` — capítulo 11: outbox, webhook firmado HMAC,
   reintentos e idempotencia del receptor.
+- `docs/12-rabbitmq.html` — capítulo 12: `QUEUE_BACKEND` con pika, colas durable
+  con TTL/dead-letter, redelivery y los comandos usados.
 
 El 08 (SSO con formularios/cookies) no se portó: FastAPI no tiene sesiones web
 y la identidad ya vivía solo en el IdP. El 09 (resiliencia) queda para después:
@@ -141,7 +172,7 @@ los reintentos y el circuit breaker protegen el camino opaco que permanece.
 ```bash
 cd user-service && uv run pytest     # 32 tests
 cd task-service && uv run pytest     # 33 tests
-cd billing-service && uv run pytest  # 28 tests
+cd billing-service && uv run pytest  # 34 tests
 ```
 
 Los tests no levantan servidores ni tocan la red real: la identidad sale de
