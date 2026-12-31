@@ -379,8 +379,9 @@ cd billing-service &amp;&amp; QUEUE_BACKEND=database uv run python -m app.worker
 <hr>
 
 <footer>
-<p><em>Nota:</em> <code>QUEUE_BACKEND</code> vale <code>database</code> por defecto, así
-que el flujo del capítulo 11 sigue funcionando sin Docker. Para rabbitmq se declaran
+<p><em>Nota:</em> con <code>QUEUE_BACKEND=database</code> el flujo del capítulo 11
+sigue funcionando sin Docker; la suite de billing fuerza esa llave para no
+depender del broker. Para rabbitmq se declaran
 además <code>RABBITMQ_HOST</code>, <code>RABBITMQ_PORT</code>,
 <code>RABBITMQ_USER</code>, <code>RABBITMQ_PASSWORD</code>,
 <code>RABBITMQ_VHOST</code>, <code>RABBITMQ_QUEUE</code>,

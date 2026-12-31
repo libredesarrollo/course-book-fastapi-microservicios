@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Un cuarto servicio en Django, con el mismo token</title>
+</head>
+<body>
+
+<article>
+
+<header>
+<h1>Un cuarto servicio en Django, con el mismo token</h1>
+
+<p><strong>Resumen:</strong> ser un microservicio no depende del framework, sino de
+hablar el contrato HTTP. Aquí añado <code>tags-service</code>, un CRUD pequeño
+escrito en Django en vez de FastAPI. No tiene login propio: reutiliza el paquete
+de la frontera del IdP, así que el mismo token de user-service sirve para
+tareas, facturas y tags. Tampoco tiene DRF: vistas planas con un decorator,
+suficiente para algo demostrativo.</p>
+</header>
+
+<nav>
+<h2>Contenido</h2>
+<ol>
+<li><a href="#que">Qué se reutiliza y qué se adapta</a></li>
+<li><a href="#proyecto">El proyecto uv de Django</a></li>
+<li><a href="#auth">La autenticación: <code>@bearer_user</code></a></li>
+<li><a href="#traza">La traza: middleware de <code>X-Request-Id</code></a></li>
+<li><a href="#crud">El modelo y el CRUD</a></li>
+<li><a href="#verificacion">Verificación contra el IdP real</a></li>
+<li><a href="#tests">Tests herméticos</a></li>
+<li><a href="#comandos">Comandos usados</a></li>
+</ol>
+</nav>
+
+<hr>
+
+<h2 id="que">1. Qué se reutiliza y qué se adapta</h2>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Se reutiliza tal cual</th><th>Hay que adaptarlo a Django</th></tr>
+<tr><td><code>verify_token(token)</code>: opaco vía <code>GET /api/user</code>, JWT local con JWKS cacheada</td><td>La lectura del header: <code>request.META["HTTP_AUTHORIZATION"]</code></td></tr>
+<tr><td>El dict <code>{id, name, email}</code> y los 401/502/503 de la frontera</td><td>La traducción de <code>fastapi.HTTPException</code> a <code>JsonResponse</code></td></tr>
+<tr><td>El <code>ContextVar</code> <code>request_id</code> y <code>configure_logging()</code></td><td>El middleware que fija y limpia ese ContextVar por petición</td></tr>
+<tr><td>La regla de que el dueño lo pone el sistema</td><td>El modelo ORM y las migrations de Django</td></tr>
+</table>
+
+<p>Lo único "de FastAPI" dentro del paquete 2 es que lanza
+<code>fastapi.HTTPException</code>. En Django se instala el paquete en modo
+editable (trae <code>fastapi</code> como dependencia) y se captura esa
+excepción. No se tocó ningún servicio existente ni los paquetes internos.</p>
+
+<h2 id="proyecto">2. El proyecto uv de Django</h2>
+
+<p><code>tags-service/</code> es un proyecto <code>uv</code> independiente, como
+los otros tres, con su propio <code>.venv</code>:</p>
+
+<pre><code>[project]
+name = "tags-service"
+requires-python = "&gt;=3.13"
+dependencies = [
+    "django&gt;=5.2",
+    "microservices-observability",
+    "microservices-user-service-client",
+]
+
+[dependency-groups]
+dev = ["pytest&gt;=8.0", "pytest-django&gt;=4.8"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tags_service.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.uv.sources]
+microservices-observability = { path = "../packages/microservices-observability", editable = true }
+microservices-user-service-client = { path = "../packages/microservices-user-service-client", editable = true }</code></pre>
+
+<p>Estructura mínima: <code>manage.py</code>, el proyecto
+<code>tags_service/</code> (settings, urls, asgi, wsgi) y la app <code>tags/</code>
+(modelo, vistas, auth, middleware y migrations). El paquete 3 de eventos no se
+instala: este CRUD no produce ni consume <code>task.completed</code>.</p>
+
+<pre><code>$ cd tags-service &amp;&amp; uv sync
+Using CPython 3.14.6
+Creating virtual environment at: .venv
+Resolved 34 packages in 951ms
+Installed 30 packages in 108ms
+ + django==6.1.3
+ + pytest-django==4.14.0
+ + microservices-observability==0.1.0 (editable)
+ + microservices-user-service-client==0.1.0 (editable)
+
+$ uv run python manage.py makemigrations tags
+Migrations for 'tags':
+  tags/migrations/0001_initial.py
+    + Create model Tag
+
+$ uv run python manage.py check
+System check identified no issues (0 silenced).</code></pre>
+
+<h2 id="auth">3. La autenticación: <code>@bearer_user</code></h2>
+
+<p>El header malformado se rechaza antes de ir a la red, igual que en los
+<code>deps.py</code> de FastAPI. Después se llama a <code>verify_token</code> y
+se traduce su <code>HTTPException</code> al mismo código y el mismo
+<code>detail</code>:</p>
+
+<pre><code>def bearer_user(view):
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        parts = request.META.get("HTTP_AUTHORIZATION", "").split(" ", 1)
+        # El header malformado se rechaza aquí, sin llamar al IdP.
+        if len(parts) != 2 or parts[0] != "Bearer" or not parts[1].strip():
+            return JsonResponse({"detail": "Token no presentado o malformado"}, status=401)
+        try:
+            request.identity = verify_token(parts[1].strip())
+        except HTTPException as exc:
+            return JsonResponse({"detail": exc.detail}, status=exc.status_code)
+        try:
+            return view(request, *args, **kwargs)
+        except ApiError as exc:
+            return JsonResponse({"detail": exc.detail}, status=exc.status)
+
+    # Son vistas de API: Bearer, no cookies de sesión ni CSRF.
+    wrapped.csrf_exempt = True
+    return wrapped</code></pre>
+
+<p><code>ApiError</code> es el equivalente del <code>HTTPException</code> que
+lanza el esquema de validación de FastAPI: lleva los 422 de validación, el 403
+de "no es tu tag" y el 404 de "tag no encontrado". No se usa
+<code>django.contrib.auth</code>, ni sesiones, ni cookies: no hace falta un
+login propio cuando el IdP ya emite el token que usan los otros servicios.</p>
+
+<h2 id="traza">4. La traza: middleware de <code>X-Request-Id</code></h2>
+
+<p>El paquete de observabilidad trae el <code>ContextVar</code> y el filtro de
+logging, pero su middleware es de Starlette. En Django basta un middleware
+síncrono que fije el valor al entrar y lo resete al salir:</p>
+
+<pre><code>class RequestIdMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        rid = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
+        token = request_id.set(rid)
+        try:
+            response = self.get_response(request)
+        finally:
+            request_id.reset(token)
+        response[REQUEST_ID_HEADER] = rid
+        return response</code></pre>
+
+<p>El cliente del IdP lee ese mismo <code>ContextVar</code>, así que el id
+llega en la cabecera <code>X-Request-Id</code> de la llamada a
+<code>user-service</code> y aparece en los logs con
+<code>configure_logging("tags-service", LOGGER_NAME, "django.request")</code>.
+El endpoint <code>/health</code> es una vista plana con el mismo payload
+estático que usa el paquete 1: no consulta la base de datos.</p>
+
+<h2 id="crud">5. El modelo y el CRUD</h2>
+
+<pre><code>STATUSES = ("active", "archived")
+
+class Tag(models.Model):
+    user_id = models.PositiveIntegerField(db_index=True)
+    name = models.CharField(max_length=100)
+    color = models.CharField(max_length=32, default="#3b82f6")
+    status = models.CharField(max_length=20, default="active")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)</code></pre>
+
+<p>El <code>user_id</code> sale de <code>request.identity["id"]</code>; un
+<code>{"user_id": 999}</code> en el cuerpo se ignora. Las rutas son
+<code>GET/POST /api/tags</code> y <code>GET/PUT/DELETE /api/tags/&lt;id&gt;</code>,
+con 201/200/204. Un tag ajeno da 403, uno inexistente 404 y un
+<code>status</code> fuera de <code>active|archived</code> da 422, con los
+mismos textos de error que en las otras suites. El PUT es parcial: solo
+cambia los campos que llegan.</p>
+
+<h2 id="verificacion">6. Verificación contra el IdP real</h2>
+
+<p>Los puertos 8000/8003 están ocupados en esta máquina, así que la prueba se
+hizo en 8100 (IdP) y 8103 (Django). El mismo token opaco de Ana funciona en
+los cuatro servicios:</p>
+
+<pre><code>$ curl -s -X POST http://127.0.0.1:8100/api/tokens -H 'Content-Type: application/json' \
+    -d '{"email":"ana.torres@example.com","password":"password"}'
+{"token":"...","token_type":"Bearer",...}
+
+$ curl -s -X POST http://127.0.0.1:8103/api/tags \
+    -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+    -H 'X-Request-Id: demo-tags-001' -d '{"name":"Urgente","color":"#ef4444"}'
+{"id": 1, "user_id": 1, "name": "Urgente", "color": "#ef4444", "status": "active", ...}
+
+$ curl -s http://127.0.0.1:8103/api/tags -H "Authorization: Bearer $TOKEN"
+[{"id": 1, "user_id": 1, "name": "Urgente", ...}]
+
+$ curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8103/api/tags
+401
+
+$ curl -s -X PUT http://127.0.0.1:8103/api/tags/1 -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" -d '{"status":"archived"}'
+{"id": 1, "name": "Urgente", "status": "archived", ...}
+
+$ curl -s -o /dev/null -w '%{http_code}' -X DELETE http://127.0.0.1:8103/api/tags/1 \
+    -H "Authorization: Bearer $TOKEN"
+204</code></pre>
+
+<p>El log del servidor Django muestra el <code>GET /api/user</code> al IdP por
+cada petición autenticada, igual que en task-service y billing-service. Los
+servicios de prueba se apagaron al terminar.</p>
+
+<h2 id="tests">7. Tests herméticos</h2>
+
+<p>pytest-django con <code>django.test.Client</code>, BD <code>:memory:</code> y
+un fixture autouse que sustituye <code>_http_get</code> del paquete 2: ningún
+test necesita el IdP, el broker ni un servidor en pie. Los que consultan el ORM
+llevan <code>@pytest.mark.django_db</code>. Se cubren el header malformado sin
+red, 401/502/503 del IdP, JWT inválido sin red, propagación y limpieza del
+<code>request_id</code>, el warning de la frontera con traza, el CRUD completo,
+el 403, el 404, el 422 y la inyección de <code>user_id</code>.</p>
+
+<pre><code>$ cd tags-service &amp;&amp; uv run pytest -q
+..................                                                       [100%]</code></pre>
+
+<table border="1" cellpadding="6" cellspacing="0">
+<tr><th>Suite</th><th>Framework</th><th>Tests</th></tr>
+<tr><td>user-service</td><td>FastAPI</td><td>32</td></tr>
+<tr><td>task-service</td><td>FastAPI</td><td>33</td></tr>
+<tr><td>billing-service</td><td>FastAPI</td><td>34</td></tr>
+<tr><td>tags-service</td><td>Django</td><td><strong>18</strong></td></tr>
+</table>
+
+<h2 id="comandos">8. Comandos usados</h2>
+
+<pre><code># Crear el proyecto e instalar dependencias (desde la raíz)
+mkdir tags-service
+cd tags-service &amp;&amp; uv sync
+
+# Django
+cd tags-service &amp;&amp; uv run python manage.py makemigrations tags
+cd tags-service &amp;&amp; uv run python manage.py check
+cd tags-service &amp;&amp; uv run python manage.py migrate
+cd tags-service &amp;&amp; uv run python manage.py runserver 8103 --noreload
+
+# IdP y prueba real (la prueba usó 8100/8103; en el día a día son 8000/8003)
+cd user-service &amp;&amp; uv run uvicorn app.main:app --port 8100
+cd tags-service &amp;&amp; USER_SERVICE_URL=http://127.0.0.1:8100 \
+    uv run python manage.py runserver 8103 --noreload
+
+# Suites
+cd user-service &amp;&amp; uv run pytest -q
+cd task-service &amp;&amp; uv run pytest -q
+cd billing-service &amp;&amp; uv run pytest -q
+cd tags-service &amp;&amp; uv run pytest -q</code></pre>
+
+<hr>
+
+<footer>
+<p><em>Nota:</em> este servicio no participa en los eventos del capítulo 11 ni
+en RabbitMQ. Si más adelante tags quiere reaccionar a <code>task.completed</code>,
+el firmador HMAC del paquete 3 es stdlib y se reusa igual; lo que sí pediría un
+adaptador delgado es <code>verify_event()</code>, que hoy espera un
+<code>Request</code> de Starlette.</p>
+</footer>
+
+</article>
+
+</body>
+</html>

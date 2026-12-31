@@ -1,9 +1,10 @@
 # demo-microservicios (formato FastAPI)
 
-El mismo proyecto de la serie, escrito en FastAPI. Tres servicios, tres paquetes
-internos, tokens opacos o JWT RS256 (stateless) según `TOKEN_MODE`, y eventos
-`task.completed` repartidos por outbox y webhook firmado. La cola de facturas puede
-correr sobre SQLite o sobre RabbitMQ (`QUEUE_BACKEND`).
+El mismo proyecto de la serie, escrito en FastAPI, más un cuarto servicio
+demostrativo en Django. Tres paquetes internos, tokens opacos o JWT RS256
+(stateless) según `TOKEN_MODE`, y eventos `task.completed` repartidos por outbox y
+webhook firmado. La cola de facturas puede correr sobre SQLite o sobre RabbitMQ
+(`QUEUE_BACKEND`).
 
 ## Servicios
 
@@ -12,10 +13,11 @@ correr sobre SQLite o sobre RabbitMQ (`QUEUE_BACKEND`).
 | user-service   | 8000   | IdP: login email/password, token opaco (60 min) o JWT (15 min)  |
 | task-service   | 8001   | CRUD de tareas por usuario; identidad validada en la frontera  |
 | billing-service | 8002  | CRUD de facturas por usuario; mismo paquete de frontera        |
+| tags-service    | 8003  | CRUD de tags en **Django**; mismo IdP, mismo `X-Request-Id`     |
 
 Cada servicio es un proyecto `uv` independiente (su propio `pyproject.toml` y
-`.venv`), sin workspace. SQLite: `database.sqlite` en el directorio de cada
-servicio (en los tests, `:memory:`).
+`.venv`), sin workspace. SQLite: `database.sqlite` en los servicios FastAPI y
+`db.sqlite3` en Django (en los tests, `:memory:`).
 
 ## Paquetes internos
 
@@ -41,6 +43,10 @@ cd user-service && uv run uvicorn app.main:app --port 8000
 # Otros dos servicios, cada uno en su directorio
 cd task-service && uv run uvicorn app.main:app --port 8001
 cd billing-service && uv run uvicorn app.main:app --port 8002
+
+# El cuarto servicio es Django: migrations propias y runserver
+cd tags-service && uv run python manage.py migrate
+cd tags-service && uv run python manage.py runserver 8003
 ```
 
 Seed: `cd user-service && uv run python -m app.seed`
@@ -74,6 +80,11 @@ curl -X POST http://127.0.0.1:8002/api/bills \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" -d '{"task_title": "Informe", "amount": 10.5}'
 
+# el MISMO token también vale para el servicio Django
+curl -X POST http://127.0.0.1:8003/api/tags \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" -d '{"name": "Urgente", "color": "#ef4444"}'
+
 # cerrar sesión -> 204
 # opaco: la fila se borra y el token muere al instante
 # JWT: no-op validado; el token sigue vivo hasta exp (15 min)
@@ -94,6 +105,9 @@ curl -X DELETE http://127.0.0.1:8000/api/tokens -H "Authorization: Bearer $TOKEN
   `status` fuera de `pending|completed` 422.
 - `GET/POST/PUT/DELETE /api/bills` — igual, con `status` `pending|paid` y
   `amount > 0`.
+- `GET/POST/PUT/DELETE /api/tags` (Django) — 201/200/204; ajeno 403,
+  inexistente 404, `status` fuera de `active|archived` 422. El `user_id` lo
+  pone el sistema desde el token; `name` y `color` son opcionales en el PUT.
 - `POST /api/events` — webhook firmado HMAC SHA-256, autenticación servicio a
   servicio (no JWT): 500 sin secreto, 401 si falla frescura o firma,
   200 `duplicate` en replay, 202 tipo conocido y encolado, 204 desconocido.
@@ -103,6 +117,8 @@ curl -X DELETE http://127.0.0.1:8000/api/tokens -H "Authorization: Bearer $TOKEN
 Toda la comunicación con el IdP vive en
 `packages/microservices-user-service-client/`. Ni task-service ni
 billing-service tienen copia local; sus `deps.py` solo llaman a `verify_token`.
+tags-service tampoco: su `tags/auth.py` adaptó `verify_token` a un decorator de
+vistas planas de Django y traduce la `HTTPException` de FastAPI a `JsonResponse`.
 
 - JWT: firma RS256 verificada con JWKS cacheada (1 h), sin salto de red por
   petición. Con el IdP caído y caché caliente → **200**; con caché fría → 503.
@@ -129,8 +145,8 @@ Los secretos deben coincidir: `BILLING_EVENTS_SECRET` en task-service =
 ## RabbitMQ (capítulo 12)
 
 El mismo contrato de colas con un broker real. `QUEUE_BACKEND` decide el transporte
-en billing-service: `database` (default) usa la tabla `invoice_jobs`; `rabbitmq`
-publica en la cola durable `invoices` con `pika` y el worker hace ack manual. No
+en billing-service: `database` usa la tabla `invoice_jobs`; `rabbitmq` publica en
+la cola durable `invoices` con `pika` y el worker hace ack manual. No
 toca el outbox ni el webhook HMAC: `dispatch_outbox` sigue siendo HTTP. Los
 reintentos se materializan como `invoices.delay.10000` / `.delay.30000` (TTL +
 dead-letter) y, agotados los intentos, `invoices.failed`. La idempotencia sigue en
@@ -147,7 +163,27 @@ docker exec demo-rabbitmq rabbitmqctl list_queues --quiet name messages_ready me
 Config del broker: `RABBITMQ_HOST` (127.0.0.1), `RABBITMQ_PORT` (5672),
 `RABBITMQ_USER`/`RABBITMQ_PASSWORD` (guest/guest), `RABBITMQ_VHOST` (`/`),
 `RABBITMQ_QUEUE` (`invoices`) e `INVOICE_JOB_BACKOFF` (`10,30`). Los tests no
-necesitan Docker: inyectan un canal falso en `publish()` y `consume_pending()`.
+necesitan Docker: inyectan un canal falso en `publish()` y `consume_pending()`,
+y el conftest fuerza `QUEUE_BACKEND=database` aunque el default de desarrollo
+apunte al broker.
+
+## tags-service: Django en el mismo ecosistema
+
+Demo deliberadamente pequeño: mismo token, misma traza, mismo contrato de
+errores, pero sin FastAPI. Vistas planas con `@bearer_user` en vez de DRF,
+modelo `Tag` con migrations de Django y sqlite propia. Se instalan los mismos
+paquetes 1 y 2 en modo editable; `django.request` y `user-service-client` salen
+por `configure_logging()` con el `request_id` del middleware. El header
+malformado se rechaza antes de ir a la red; opaco → IdP, JWT → verificación
+local, con los mismos 401/502/503 de siempre.
+
+```bash
+cd tags-service && uv sync
+cd tags-service && uv run python manage.py makemigrations tags
+cd tags-service && uv run python manage.py migrate
+cd tags-service && uv run python manage.py runserver 8003
+cd tags-service && uv run pytest -q
+```
 
 ## Docs de la serie
 
@@ -162,6 +198,8 @@ necesitan Docker: inyectan un canal falso en `publish()` y `consume_pending()`.
   reintentos e idempotencia del receptor.
 - `docs/12-rabbitmq.html` — capítulo 12: `QUEUE_BACKEND` con pika, colas durable
   con TTL/dead-letter, redelivery y los comandos usados.
+- `docs/13-django-tags.html` — extra: cuarto servicio en Django reutilizando
+  la frontera del IdP; CRUD de tags, middleware de traza y comandos usados.
 
 El 08 (SSO con formularios/cookies) no se portó: FastAPI no tiene sesiones web
 y la identidad ya vivía solo en el IdP. El 09 (resiliencia) queda para después:
@@ -173,6 +211,7 @@ los reintentos y el circuit breaker protegen el camino opaco que permanece.
 cd user-service && uv run pytest     # 32 tests
 cd task-service && uv run pytest     # 33 tests
 cd billing-service && uv run pytest  # 34 tests
+cd tags-service && uv run pytest     # 18 tests (pytest-django)
 ```
 
 Los tests no levantan servidores ni tocan la red real: la identidad sale de
@@ -180,3 +219,42 @@ overrides, y la frontera se sustituye por stubs (`_http_get` para el opaco,
 `jwks._http_get` para la JWKS). Las claves JWT se generan en memoria o en
 `tmp_path`. El dispatcher se prueba con un `http_post` falso y el receptor se
 firma de verdad con `sign()`; tampoco hace falta billing ni el broker en pie.
+
+## Curls de ejemplo contra tags-service (Django)
+
+Requiere `user-service` en el puerto 8000, `tags-service` en el 8003 y el seed
+ejecutado. El token se obtiene del IdP y se reutiliza en todas las llamadas
+(recuerda que el rate limit del login es 5/min por cuenta):
+
+```bash
+# 1. Login en el IdP -> exporta $TOKEN (equivale a export TOKEN="<token del 201>")
+export TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"ana.torres@example.com","password":"password"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+
+# 2. Crear -> 201 (user_id lo pone el sistema; X-Request-Id es opcional)
+curl -s -X POST http://127.0.0.1:8003/api/tags \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'X-Request-Id: demo-tags-001' \
+  -d '{"name":"FINAL","color":"#ef4444"}'
+# {"id": 5, "user_id": 1, "name": "FINAL", "color": "#ef4444", "status": "active", ...}
+
+# 3. Listar los míos -> 200 [...]
+curl -s http://127.0.0.1:8003/api/tags \
+  -H "Authorization: Bearer $TOKEN"
+
+# 4. Editar parcial (sustituye 1 por el id devuelto al crear) -> 200
+curl -i -X PUT http://127.0.0.1:8003/api/tags/1 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"archived"}'
+
+# 5. Borrar -> 204 (sin cuerpo)
+curl -i -X DELETE http://127.0.0.1:8003/api/tags/1 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Para un recorrido automático más completo (incluye los errores 401/403/404/422
+y limpia lo que crea), desde `tags-service/` ejecuta `./demo.sh`.

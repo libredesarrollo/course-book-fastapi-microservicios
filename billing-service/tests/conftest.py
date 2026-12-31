@@ -46,6 +46,12 @@ def clear_event_data() -> None:
 
 
 @pytest.fixture(autouse=True)
+def queue_backend_database(monkeypatch):
+    # La suite nunca necesita el broker, aunque el default de dev sea rabbitmq.
+    monkeypatch.setattr(config, "QUEUE_BACKEND", "database")
+
+
+@pytest.fixture(autouse=True)
 def events_secret(monkeypatch):
     # El entorno de tests no define la clave; cada test la tiene garantizada
     # salvo el que la vacía a propósito para comprobar el 500.

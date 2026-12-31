@@ -1,0 +1,23 @@
+[project]
+name = "tags-service"
+version = "0.1.0"
+description = "CRUD demostrativo de tags en Django, autenticado con el IdP de la serie"
+requires-python = ">=3.13"
+dependencies = [
+    "django>=5.2",
+    "microservices-observability",
+    "microservices-user-service-client",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-django>=4.8"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tags_service.settings"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.uv.sources]
+microservices-observability = { path = "../packages/microservices-observability", editable = true }
+microservices-user-service-client = { path = "../packages/microservices-user-service-client", editable = true }

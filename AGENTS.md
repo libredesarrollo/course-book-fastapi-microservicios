@@ -1,6 +1,7 @@
 # AGENTS.md — demo-microservicios (formato FastAPI)
 
-Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + RabbitMQ).
+Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + RabbitMQ),
+más el servicio demostrativo de tags en Django.
 
 ## Reglas duras
 
@@ -9,7 +10,8 @@ Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + Ra
   videos de la serie); solo sirve de referencia de contratos y de docs.
 - Cada servicio es un proyecto `uv` independiente: instalar y correr SIEMPRE
   desde su directorio (`cd user-service && uv run …`). No hay workspace. Los
-  paquetes bajo `packages/` también son proyectos `uv` propios.
+  paquetes bajo `packages/` también son proyectos `uv` propios. Tres servicios
+  son FastAPI; `tags-service` es Django (vistas planas, no DRF ni `contrib.auth`).
 - Python ≥3.13 (uv creó venvs con 3.14). `pyproject.toml` por servicio con
   `[dependency-groups] dev = ["pytest"]`.
 - **No añadir comentarios de código "por si acaso"**: solo donde explican
@@ -113,7 +115,8 @@ Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + Ra
   - `docker-compose.yml` en la **raíz** con `rabbitmq:4-management` (5672 y
     15672, guest/guest). El broker se levanta con `docker compose up -d`; los
     tests NUNCA lo necesitan: inyectan un `FakeChannel` por
-    `connection_factory`.
+    `connection_factory` y el conftest de billing fuerza
+    `QUEUE_BACKEND=database` aunque el default de desarrollo apunte al broker.
   - Colas auto-declaradas durable: `invoices`, `invoices.failed`, el exchange
     `invoices.dlx` y `invoices.delay.<ms>` con `x-message-ttl` +
     dead-letter a `invoices`. `INVOICE_JOB_BACKOFF` (10,30 s) y
@@ -125,6 +128,26 @@ Reglas del repo y patrones asentados hasta el capítulo 12 (colas y eventos + Ra
     `bills.event_id UNIQUE`; el broker no la compra.
   - El cartero HTTP no se migró a AMQP: `dispatch_outbox` sigue firmando con
     HMAC. Config del broker: `RABBITMQ_HOST/PORT/USER/PASSWORD/VHOST/QUEUE`.
+
+- tags-service (Django, extra demostrativo): proyecto `uv` propio con
+  `django>=5.2`, pytest y pytest-django. Copia los paquetes 1 y 2 en modo
+  editable; **no** tiene `deps.py` de FastAPI: `tags/auth.py` decora las vistas
+  con `@bearer_user`, lee `HTTP_AUTHORIZATION`, rechaza el header malformado
+  sin red, llama a `verify_token` y traduce `fastapi.HTTPException` a
+  `JsonResponse` con el mismo `status_code` y `detail`. `ApiError` lleva los
+  422/403/404 del CRUD. Sin `django.contrib.auth`, sin DRF, sin CSRF (Bearer).
+  - Middleware propio `tags/middleware.py`: fija/resetea el `ContextVar`
+    `request_id` de observabilidad y responde con `X-Request-Id`. `/health`
+    es una vista plana con el mismo payload estático que el paquete 1.
+    `configure_logging("tags-service", LOGGER_NAME, "django.request")`.
+  - `Tag` con `user_id` **del sistema**, `name`, `color`, `status`
+    (`active|archived`), `created_at`, `updated_at`; migrations de Django en
+    `tags/migrations/`, sqlite en `db.sqlite3`. Contrato: ajeno 403,
+    inexistente 404, status inválido 422, DELETE 204.
+  - Tests herméticos con `django.test.Client`, BD `:memory:`, autouse que
+    stubbia `demo.microservices.user_service_client._http_get`. Los que tocan
+    el ORM llevan `@pytest.mark.django_db`. Verificado también contra el IdP
+    real: login opaco en 8100, CRUD en 8103 con el mismo token.
 
 ## La frontera (patrón central)
 
@@ -171,6 +194,8 @@ El paquete 2 declara su dependencia del paquete 1 con su propio
   con `check_same_thread: False`, y `StaticPool` para `:memory:` en tests
   (ver `*/app/db.py`). `pika>=1.3` solo en billing-service para el broker.
 - Tests: pytest + TestClient **de FastAPI** (starlette), sin servers en pie.
+  En `tags-service`, pytest-django + `django.test.Client` con BD `:memory:`;
+  los tests que consultan el ORM llevan `@pytest.mark.django_db`.
   En `user-service`, BD `:memory:` por `DATABASE_URL` fijada en tests.
   La identidad sale de `app.dependency_overrides`; el IdP se stubbia
   reemplazando `demo.microservices.user_service_client._http_get` (opaco) o
@@ -185,6 +210,7 @@ El paquete 2 declara su dependencia del paquete 1 con su propio
 | user-service  | 8000   | PBKDF2 (stdlib) + sha256 token | `/api/tokens`, `/api/user`, `/api/jwks.json` |
 | task-service  | 8001   | productor del outbox           | `/api/tasks` (CRUD), CLI `app.dispatch_outbox` |
 | billing-service | 8002 | receptor del webhook           | `/api/bills` (CRUD), `POST /api/events`, CLI `app.worker` |
+| tags-service    | 8003 | Django: CRUD de tags           | `/api/tags` (CRUD), `/health`, `manage.py` |
 
 Seed: `uv run python -m app.seed` desde `user-service/` —
 ana.torres@example.com y luis.ramirez@example.com / `password`.
@@ -195,6 +221,7 @@ ana.torres@example.com y luis.ramirez@example.com / `password`.
 cd user-service && uv run pytest          # 32 tests
 cd task-service && uv run pytest          # 33 tests
 cd billing-service && uv run pytest       # 34 tests
+cd tags-service && uv run pytest          # 18 tests (Django)
 
 cd user-service && uv add 'pyjwt>=2.8' 'cryptography>=42'
 cd packages/microservices-user-service-client && uv add 'pyjwt>=2.8' 'cryptography>=42'
@@ -210,4 +237,7 @@ cd billing-service && uv run python -m app.worker         # drena invoice_jobs
 docker compose up -d                                     # broker (desde la raíz)
 cd billing-service && uv add 'pika>=1.3'                 # driver AMQP
 cd billing-service && QUEUE_BACKEND=rabbitmq uv run python -m app.worker
+
+cd tags-service && uv run python manage.py migrate
+cd tags-service && uv run python manage.py runserver 8003
 ```
